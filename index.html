@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Private Media Downloader</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    :root {
+      --bg: var(--tg-theme-bg-color, #111318);
+      --card: var(--tg-theme-secondary-bg-color, #1b1f27);
+      --text: var(--tg-theme-text-color, #f1f5f9);
+      --hint: var(--tg-theme-hint-color, #94a3b8);
+      --btn: var(--tg-theme-button-color, #2563eb);
+      --btn-text: var(--tg-theme-button-text-color, #ffffff);
+      --border: rgba(255, 255, 255, 0.08);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 16px;
+      min-height: 100vh;
+    }
+
+    .container {
+      max-width: 480px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .header h1 {
+      font-size: 20px;
+      font-weight: 700;
+    }
+
+    .header p {
+      font-size: 13px;
+      color: var(--hint);
+      margin-top: 4px;
+    }
+
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--hint);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .input-row {
+      display: flex;
+      gap: 8px;
+    }
+
+    input[type="url"] {
+      flex: 1;
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      font-size: 14px;
+      outline: none;
+    }
+
+    input[type="url"]:focus {
+      border-color: var(--btn);
+    }
+
+    .paste-btn {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0 14px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .seg-group {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 8px;
+    }
+
+    .seg-group.three {
+      grid-template-columns: repeat(3, 1fr);
+    }
+
+    .seg-btn {
+      background: var(--bg);
+      color: var(--hint);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .seg-btn.active {
+      background: var(--btn);
+      color: var(--btn-text);
+      border-color: var(--btn);
+    }
+
+    .submit-btn {
+      width: 100%;
+      background: var(--btn);
+      color: var(--btn-text);
+      border: none;
+      border-radius: 12px;
+      padding: 14px;
+      font-size: 15px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    .submit-btn:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+
+    .status {
+      font-size: 13px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      display: none;
+    }
+
+    .status.ok {
+      display: block;
+      background: rgba(34, 197, 94, 0.15);
+      color: #4ade80;
+    }
+
+    .status.err {
+      display: block;
+      background: rgba(239, 68, 68, 0.15);
+      color: #f87171;
+    }
+
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <h1>Media Downloader</h1>
+      <p>YouTube Shorts, TikTok, Instagram Reels, Facebook, X</p>
+    </div>
+
+    <div class="card">
+      <label for="urlInput">Media URL</label>
+      <div class="input-row">
+        <input id="urlInput" type="url" placeholder="https://..." autocomplete="off" />
+        <button id="pasteBtn" class="paste-btn" type="button">Paste</button>
+      </div>
+
+      <label>Format</label>
+      <div class="seg-group" id="modeGroup">
+        <button class="seg-btn active" type="button" data-mode="video">Video (MP4)</button>
+        <button class="seg-btn" type="button" data-mode="audio">Audio (MP3)</button>
+      </div>
+
+      <div id="qualitySection">
+        <label style="display:block; margin-bottom:8px;">Max Quality</label>
+        <div class="seg-group three" id="qualityGroup">
+          <button class="seg-btn active" type="button" data-quality="1080">1080p</button>
+          <button class="seg-btn" type="button" data-quality="720">720p</button>
+          <button class="seg-btn" type="button" data-quality="480">480p</button>
+        </div>
+      </div>
+
+      <button id="downloadBtn" class="submit-btn" type="button">Download to Chat</button>
+      <div id="statusBox" class="status"></div>
+    </div>
+  </div>
+
+  <script>
+    const tg = window.Telegram ? window.Telegram.WebApp : null;
+    if (tg) {
+      tg.ready();
+      tg.expand();
+    }
+
+    const urlInput = document.getElementById("urlInput");
+    const pasteBtn = document.getElementById("pasteBtn");
+    const downloadBtn = document.getElementById("downloadBtn");
+    const statusBox = document.getElementById("statusBox");
+    const qualitySection = document.getElementById("qualitySection");
+
+    let selectedMode = "video";
+    let selectedQuality = 1080;
+
+    function setStatus(msg, isError) {
+      statusBox.textContent = msg;
+      statusBox.className = "status " + (isError ? "err" : "ok");
+    }
+
+    document.querySelectorAll("#modeGroup .seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("#modeGroup .seg-btn").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        selectedMode = btn.dataset.mode;
+        qualitySection.classList.toggle("hidden", selectedMode === "audio");
+      });
+    });
+
+    document.querySelectorAll("#qualityGroup .seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("#qualityGroup .seg-btn").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        selectedQuality = Number(btn.dataset.quality);
+      });
+    });
+
+    pasteBtn.addEventListener("click", async () => {
+      try {
+        const text = await navigator.clipboard.readText();
+        if (text) urlInput.value = text.trim();
+      } catch (_err) {
+        setStatus("Clipboard blocked by client. Paste manually.", true);
+      }
+    });
+
+    downloadBtn.addEventListener("click", async () => {
+      const url = urlInput.value.trim();
+      if (!url) {
+        setStatus("Enter a valid link first.", true);
+        return;
+      }
+
+      downloadBtn.disabled = true;
+      setStatus("Sending request...", false);
+
+      try {
+        const res = await fetch("/api/download", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Telegram-Init-Data": tg ? tg.initData : "",
+          },
+          body: JSON.stringify({
+            url: url,
+            mode: selectedMode,
+            quality: selectedQuality,
+          }),
+        });
+
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          setStatus(data.error || "Request failed.", true);
+        } else {
+          setStatus(data.message || "Queued. Check your chat.", false);
+          urlInput.value = "";
+          if (tg && tg.HapticFeedback) {
+            tg.HapticFeedback.notificationOccurred("success");
+          }
+        }
+      } catch (_err) {
+        setStatus("Network error. Check server status.", true);
+      } finally {
+        downloadBtn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>
