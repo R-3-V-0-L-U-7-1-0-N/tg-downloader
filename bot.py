@@ -39,6 +39,7 @@ from config import (
     OWNER_ID,
     PORT,
     PROGRESS_REFRESH_SEC,
+    PROXY_URL,
     PUBLIC_URL,
     TG_HARD_LIMIT_BYTES,
     USE_WEBHOOK,
@@ -52,6 +53,7 @@ from downloader import (
     JobCancelledError,
     JobState,
     build_progress_bar,
+    clean_text,
     detect_platform,
     diagnose_error,
     download_media_sync,
@@ -75,7 +77,6 @@ OFF_BADGE = "\u274c OFF"
 DIVIDER = "\u2501" * 20
 
 dp = Dispatcher()
-# Strict private lock on both messages and inline button clicks
 dp.message.filter(F.from_user.id == OWNER_ID)
 dp.callback_query.filter(F.from_user.id == OWNER_ID)
 
@@ -142,7 +143,7 @@ async def safe_edit_message(
 def build_main_menu_text() -> str:
     mode_lbl = "\U0001f39b\ufe0f Ask Options" if SETTINGS.mode == "ask" else "\u26a1 Instant Download"
     return (
-        "<b>\U0001f680 Private Media Downloader</b>\n"
+        "<b>\U0001f680 Private Media Downloader v4</b>\n"
         f"{DIVIDER}\n"
         "Drop any link right here in chat:\n"
         "<code>YouTube \u2022 TikTok \u2022 Instagram \u2022 Facebook \u2022 X</code>\n\n"
@@ -210,11 +211,12 @@ def build_options_card(token: str, meta: dict[str, Any]) -> tuple[str, InlineKey
     dur = format_duration(meta.get("duration"))
     max_h = int(meta.get("max_height") or 0)
     res_line = f"{max_h}p" if max_h else "Auto"
+    strat = html.escape(str(meta.get("strategy") or "auto"))
 
     text = (
         f"<b>\U0001f3ac {title}</b>\n"
         f"{DIVIDER}\n"
-        f"\U0001f310 <b>Platform:</b> {plat}\n"
+        f"\U0001f310 <b>Platform:</b> {plat} (<code>{strat}</code>)\n"
         f"\U0001f464 <b>Creator:</b> {uploader}\n"
         f"\u23f1\ufe0f <b>Duration:</b> {dur}  |  \U0001f4d0 <b>Max:</b> {res_line}\n\n"
         "Select format to start:"
@@ -296,7 +298,7 @@ def render_live_telemetry(state: JobState) -> tuple[str, InlineKeyboardMarkup]:
         lines.append(f"\U0001f4cc {html.escape(snap['detail'])}  |  \u23f1\ufe0f {elapsed}s")
 
     if SETTINGS.show_live_logs and snap["logs"]:
-        tail = "\n".join(f"> {html.escape(line)}" for line in snap["logs"][-4:])
+        tail = "\n".join(f"> {html.escape(line)}" for line in snap["logs"][-5:])
         lines.append("")
         lines.append(f"<b>\U0001f5a5\ufe0f Background Log:</b>\n<pre>{tail}</pre>")
 
@@ -316,19 +318,21 @@ def render_live_telemetry(state: JobState) -> tuple[str, InlineKeyboardMarkup]:
 def build_status_text() -> str:
     uptime_sec = int(time.monotonic() - START_TIME)
     ffmpeg_ok = "\u2705 Ready" if shutil.which("ffmpeg") else "\u274c Missing"
-    node_ok = "\u2705 Ready" if shutil.which("node") else "\u26a0\ufe0f Missing"
+    deno_ok = "\u2705 Ready" if shutil.which("deno") else "\u26a0\ufe0f Missing"
+    proxy_ok = "\u2705 Set" if PROXY_URL else "\u26aa Off"
     dl_files = list(DOWNLOAD_DIR.glob("*"))
     dl_size = sum(p.stat().st_size for p in dl_files if p.is_file())
     run_mode = "Webhook (HTTPS)" if (USE_WEBHOOK and PUBLIC_URL.startswith("https://")) else "Polling"
 
     return (
-        "<b>\U0001f4ca System Diagnostics</b>\n"
+        "<b>\U0001f4ca System Diagnostics (v4)</b>\n"
         f"{DIVIDER}\n"
         f"\U0001f40d <b>Python:</b> <code>{platform.python_version()}</code>\n"
         f"\U0001f4e5 <b>yt-dlp:</b> <code>{yt_dlp.version.__version__}</code>\n"
         f"\U0001f39e\ufe0f <b>FFmpeg:</b> {ffmpeg_ok}\n"
-        f"\U0001f7e2 <b>Node.js:</b> {node_ok}\n"
+        f"\U0001f995 <b>Deno JS:</b> {deno_ok}\n"
         f"\U0001f36a <b>Cookies:</b> {cookies_status_text()}\n"
+        f"\U0001f6e1\ufe0f <b>Proxy:</b> {proxy_ok}\n"
         f"\U0001f310 <b>Transport:</b> {run_mode}\n"
         f"\u2699\ufe0f <b>Active Jobs:</b> {len(ACTIVE_JOBS)}\n"
         f"\U0001f4be <b>Temp Cache:</b> {len(dl_files)} files ({format_bytes(dl_size)})\n"
@@ -364,8 +368,7 @@ def build_cookies_text() -> str:
         "<b>How to update cookies:</b>\n"
         "1. Export <code>cookies.txt</code> (Netscape format) from your browser.\n"
         "2. Send the <code>cookies.txt</code> file directly in this chat.\n"
-        "3. The bot loads it immediately and gives you a <code>COOKIES_B64</code> "
-        "value if you want to save it permanently in Render Environment Variables."
+        "3. The bot activates it immediately for all platforms."
     )
 
 
@@ -468,7 +471,7 @@ async def run_inspect_flow(
             (
                 f"<b>\u23f0 Inspect Timed Out ({INSPECT_TIMEOUT_SEC}s)</b>\n"
                 f"Platform: <b>{html.escape(platform_name)}</b>\n"
-                "The site took too long to reply. You can retry or force direct download."
+                "The site took too long to reply. Try Retry or Force Download."
             ),
             kb,
         )
@@ -479,18 +482,21 @@ async def run_inspect_flow(
     except Exception as exc:
         stop_ui.set()
         await ui_task
-        err_text = str(exc)
+        err_text = clean_text(str(exc))
         cause, tip = diagnose_error(err_text)
         snap = state.snapshot()
-        tail = "\n".join(f"> {html.escape(line)}" for line in snap["logs"][-4:])
+        tail = "\n".join(f"> {html.escape(line)}" for line in snap["logs"][-5:])
         token = store_pending(url, {"url": url, "platform": platform_name, "title": url})
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
                 [
                     InlineKeyboardButton(text="\U0001f501 Retry", callback_data=f"retry_in:{token}"),
-                    InlineKeyboardButton(text="\U0001f36a Cookies", callback_data="nav:cookies"),
+                    InlineKeyboardButton(text="\u26a1 Force Best", callback_data=f"dl:{token}:best"),
                 ],
-                [InlineKeyboardButton(text="\U0001f5d1\ufe0f Dismiss", callback_data="msg:delete")],
+                [
+                    InlineKeyboardButton(text="\U0001f36a Cookies", callback_data="nav:cookies"),
+                    InlineKeyboardButton(text="\U0001f5d1\ufe0f Dismiss", callback_data="msg:delete"),
+                ],
             ]
         )
         msg_body = (
@@ -498,10 +504,10 @@ async def run_inspect_flow(
             f"{DIVIDER}\n"
             f"\U0001f4a1 <b>Cause:</b> {html.escape(cause)}\n"
             f"\U0001f527 <b>Tip:</b> {html.escape(tip)}\n"
-            f"<pre>{html.escape(err_text[:280])}</pre>"
+            f"<pre>{html.escape(err_text[:340])}</pre>"
         )
         if tail:
-            msg_body += f"\n<b>Logs:</b>\n<pre>{tail}</pre>"
+            msg_body += f"\n<b>Fallback Logs:</b>\n<pre>{tail}</pre>"
         await safe_edit_message(status_msg, msg_body, kb)
     finally:
         ACTIVE_JOBS.pop(job_id, None)
@@ -515,6 +521,7 @@ async def run_download_flow(
     status_msg: Message | None = None,
     token: str | None = None,
     reply_to_id: int | None = None,
+    preferred_strategy: str | None = None,
 ) -> None:
     audio_only = action == "mp3"
     if action in ("1080", "720", "480"):
@@ -569,6 +576,7 @@ async def run_download_flow(
                 audio_only,
                 max_height,
                 SETTINGS.auto_compress,
+                preferred_strategy,
             ),
             timeout=DOWNLOAD_TIMEOUT_SEC,
         )
@@ -684,10 +692,10 @@ async def run_download_flow(
     except Exception as exc:
         stop_ui.set()
         await ui_task
-        err_text = str(exc)
+        err_text = clean_text(str(exc))
         cause, tip = diagnose_error(err_text)
         snap = state.snapshot()
-        tail = "\n".join(f"> {html.escape(line)}" for line in snap["logs"][-4:])
+        tail = "\n".join(f"> {html.escape(line)}" for line in snap["logs"][-5:])
 
         retry_row: list[InlineKeyboardButton] = []
         if token and token in PENDING_LINKS:
@@ -706,7 +714,7 @@ async def run_download_flow(
             f"{DIVIDER}\n"
             f"\U0001f4a1 <b>Cause:</b> {html.escape(cause)}\n"
             f"\U0001f527 <b>Tip:</b> {html.escape(tip)}\n"
-            f"<pre>{html.escape(err_text[:280])}</pre>"
+            f"<pre>{html.escape(err_text[:340])}</pre>"
         )
         if tail:
             body += f"\n<b>Background Logs:</b>\n<pre>{tail}</pre>"
@@ -839,7 +847,7 @@ async def handle_cookies_upload(message: Message, bot: Bot) -> None:
         tmp_path.unlink(missing_ok=True)
 
 
-# --- Direct Link Handler (Non-blocking!) ---
+# --- Direct Link Handler ---
 @dp.message(F.text)
 async def handle_direct_link(message: Message, bot: Bot) -> None:
     url = extract_supported_url(message.text or "")
@@ -1035,7 +1043,8 @@ async def handle_callbacks(callback: CallbackQuery, bot: Bot) -> None:
                 f"<b>Duration:</b> {format_duration(m.get('duration'))}\n"
                 f"<b>Dimensions:</b> {m.get('width', 0)}x{m.get('height', 0)}\n"
                 f"<b>Views:</b> {views_txt}\n"
-                f"<b>Streams Found:</b> {m.get('format_count', 0)}"
+                f"<b>Streams Found:</b> {m.get('format_count', 0)}\n"
+                f"<b>Strategy:</b> <code>{html.escape(str(m.get('strategy', 'auto')))}</code>"
             )
             back_kb = InlineKeyboardMarkup(
                 inline_keyboard=[
@@ -1072,6 +1081,7 @@ async def handle_callbacks(callback: CallbackQuery, bot: Bot) -> None:
 
         if action in ("1080", "720", "480", "best", "mp3"):
             await callback.answer(f"Starting {action.upper()}...")
+            preferred = str(pending.meta.get("strategy") or "") or None
             spawn_task(
                 run_download_flow(
                     bot=bot,
@@ -1080,6 +1090,7 @@ async def handle_callbacks(callback: CallbackQuery, bot: Bot) -> None:
                     action=action,
                     status_msg=msg,
                     token=token,
+                    preferred_strategy=preferred,
                 )
             )
             return
@@ -1092,8 +1103,11 @@ async def handle_health(_request: web.Request) -> web.Response:
     return web.json_response(
         {
             "status": "ok",
+            "version": "v4",
             "active_jobs": len(ACTIVE_JOBS),
             "yt_dlp": yt_dlp.version.__version__,
+            "deno": bool(shutil.which("deno")),
+            "ffmpeg": bool(shutil.which("ffmpeg")),
             "uptime_sec": int(time.monotonic() - START_TIME),
         }
     )
@@ -1111,7 +1125,6 @@ async def configure_bot_ui(bot: Bot) -> None:
             BotCommand(command="cancel", description="Abort all active jobs"),
         ]
     )
-    # Replace any previous WebApp menu button with the clean native Commands button
     await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
 
 

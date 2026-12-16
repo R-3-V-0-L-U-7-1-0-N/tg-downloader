@@ -46,6 +46,7 @@ PORT = parse_int_env("PORT", 8080)
 USE_WEBHOOK = os.getenv("USE_WEBHOOK", "0").strip() == "1"
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip() or None
 WEBHOOK_PATH = "/webhook"
+PROXY_URL = os.getenv("PROXY_URL", "").strip() or None
 
 DOWNLOAD_DIR = BASE_DIR / "downloads"
 DOWNLOAD_DIR.mkdir(exist_ok=True)
@@ -59,9 +60,8 @@ HISTORY_FILE = DATA_DIR / "history.json"
 MAX_TG_UPLOAD_BYTES = 49 * 1024 * 1024  # 49MB safety cap for Bot API (50MB hard limit)
 TG_HARD_LIMIT_BYTES = 50 * 1024 * 1024
 
-INSPECT_TIMEOUT_SEC = 45
+INSPECT_TIMEOUT_SEC = 60
 DOWNLOAD_TIMEOUT_SEC = 240
-COMPRESS_TIMEOUT_SEC = 180
 PROGRESS_REFRESH_SEC = 1.6
 
 

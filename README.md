@@ -1,10 +1,10 @@
-# Private Telegram Media Downloader v3 (Chat-Native + Live Telemetry)
+# Private Telegram Media Downloader v4
 
-Private Telegram bot locked to `OWNER_ID=6020946229`.
+Chat-native Telegram downloader locked to `OWNER_ID=6020946229`.
 
-## Features
-- Chat-native workflow: paste any link directly in Telegram and choose quality/format via inline buttons.
-- Live real-time progress dashboard: stage checklist, progress bar, downloaded/total MB, speed, ETA, elapsed time, and background `yt-dlp` / `FFmpeg` log stream.
-- Non-blocking background execution (prevents Render webhook timeouts and hangs) with hard timeouts and live `Abort Job` button.
-- IPv4 enforcement (`0.0.0.0`) to prevent cloud IPv6 hangs on YouTube/TikTok/Instagram.
-- Built-in `/settings`, `/status`, `/history`, `/cookies` (upload `cookies.txt` directly in chat), `/mp3`, and `/cancel`.
+## What Changed in v4
+- Removed hardcoded desktop User-Agent override that broke YouTube/TikTok mobile clients.
+- Added automatic multi-strategy fallback engine (`android_vr` -> `tv/mweb` -> `default EJS` -> `web_embedded` for YouTube, plus `curl_cffi` Chrome TLS impersonation for TikTok/Instagram/X/Facebook).
+- Replaced old Debian `nodejs` with official **Deno** binary in `Dockerfile` for `yt-dlp-ejs` YouTube signature solving.
+- Added optional `PROXY_URL` environment variable support.
+- Live fallback telemetry shown directly inside the Telegram status message.

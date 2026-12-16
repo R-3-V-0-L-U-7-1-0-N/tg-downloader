@@ -11,7 +11,7 @@ from urllib.parse import urlparse
 
 import yt_dlp
 
-from config import COOKIES_FILE, DOWNLOAD_DIR, MAX_TG_UPLOAD_BYTES
+from config import COOKIES_FILE, DOWNLOAD_DIR, MAX_TG_UPLOAD_BYTES, PROXY_URL
 
 URL_PATTERN = re.compile(
     r"(https?://(?:[\w-]+\.)?"
@@ -26,6 +26,10 @@ ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 class JobCancelledError(Exception):
     """Raised when the user aborts an active job."""
+
+
+def clean_text(text: str) -> str:
+    return ANSI_ESCAPE_RE.sub("", text or "").strip()
 
 
 def extract_supported_url(text: str) -> str | None:
@@ -93,40 +97,40 @@ def build_progress_bar(percent: float, width: int = 14) -> str:
 
 def diagnose_error(err_text: str) -> tuple[str, str]:
     """Return (short_cause, actionable_tip) for common yt-dlp / platform failures."""
-    low = err_text.lower()
+    low = clean_text(err_text).lower()
     if "sign in to confirm" in low or "not a bot" in low:
         return (
-            "YouTube bot-check blocked this server IP.",
-            "Upload your cookies.txt via /cookies to bypass immediately.",
+            "YouTube blocked this cloud IP across all client fallbacks.",
+            "Upload cookies.txt in chat (/cookies) or set PROXY_URL in Render.",
         )
-    if "login required" in low or "cookies" in low or ("instagram" in low and "rate-limit" in low):
+    if "login required" in low or ("instagram" in low and "rate-limit" in low):
         return (
-            "Platform requires an authenticated session.",
-            "Export cookies.txt from a logged-in browser and upload via /cookies.",
+            "Platform requires a logged-in session.",
+            "Send cookies.txt directly in chat (/cookies) to unlock immediately.",
         )
     if "private video" in low or "unavailable" in low or "removed" in low:
         return (
-            "Media is private, deleted, or region-locked.",
-            "Check that the link opens publicly or add cookies via /cookies.",
+            "Media is private, deleted, or region-restricted.",
+            "Confirm the link is public or provide cookies.txt via /cookies.",
         )
     if "timed out" in low or "timeout" in low:
         return (
             "Connection timed out while contacting the platform.",
-            "Tap Retry; if it repeats, the platform may be throttling cloud IPs.",
+            "Tap Retry; if it repeats, the platform is throttling this server IP.",
         )
     if "ffmpeg" in low:
         return (
             "FFmpeg failed during merge or compression.",
-            "Verify FFmpeg is installed on the host (/status).",
+            "Check /status to verify FFmpeg availability.",
         )
-    if "unsupported url" in low:
+    if "requested format is not available" in low:
         return (
-            "Link format is not supported by yt-dlp.",
-            "Make sure you copied the direct video/reel/short URL.",
+            "Selected resolution is not offered by the platform.",
+            "Tap Best Auto to let the engine pick the highest available stream.",
         )
     return (
-        "Extractor failed while fetching this link.",
-        "Tap Retry or inspect the background logs below.",
+        "All fallback strategies failed for this link.",
+        "Check the error details below and try /cookies if it is a login/bot block.",
     )
 
 
@@ -136,7 +140,7 @@ class JobState:
     url: str
     platform: str
     action_label: str
-    stage: str = "inspect"  # inspect, download, process, upload, done, error, cancelled
+    stage: str = "inspect"
     percent: float = 0.0
     downloaded_bytes: int = 0
     total_bytes: int = 0
@@ -144,17 +148,17 @@ class JobState:
     eta_sec: int | None = None
     detail: str = "Initializing..."
     started_at: float = field(default_factory=time.monotonic)
-    logs: deque[str] = field(default_factory=lambda: deque(maxlen=6))
+    logs: deque[str] = field(default_factory=lambda: deque(maxlen=8))
     cancel_event: threading.Event = field(default_factory=threading.Event)
     lock: threading.Lock = field(default_factory=threading.Lock)
     active_process: subprocess.Popen[str] | None = None
 
     def add_log(self, msg: str) -> None:
-        cleaned = ANSI_ESCAPE_RE.sub("", msg).strip()
+        cleaned = clean_text(msg)
         if not cleaned:
             return
-        if len(cleaned) > 90:
-            cleaned = cleaned[:87] + "..."
+        if len(cleaned) > 95:
+            cleaned = cleaned[:92] + "..."
         with self.lock:
             if not self.logs or self.logs[-1] != cleaned:
                 self.logs.append(cleaned)
@@ -199,7 +203,7 @@ class YtdlpLogBridge:
         self.state = state
 
     def debug(self, msg: str) -> None:
-        text = msg.strip()
+        text = clean_text(msg)
         if not text:
             return
         if text.startswith("[download]") and "%" in text:
@@ -225,13 +229,89 @@ class YtdlpLogBridge:
         self.state.add_log(msg)
 
     def warning(self, msg: str) -> None:
-        self.state.add_log(f"[warn] {msg}")
+        text = clean_text(msg)
+        if "ignoring" in text.lower() and "cookie" in text.lower():
+            return
+        self.state.add_log(f"[warn] {text}")
 
     def error(self, msg: str) -> None:
         self.state.add_log(f"[err] {msg}")
 
 
-def _base_ydl_opts(state: JobState) -> dict[str, Any]:
+def _available_js_runtimes() -> dict[str, dict[str, Any]]:
+    runtimes: dict[str, dict[str, Any]] = {}
+    if shutil.which("deno"):
+        runtimes["deno"] = {}
+    if shutil.which("node"):
+        runtimes["node"] = {}
+    return runtimes
+
+
+def _build_strategies(platform_name: str) -> list[tuple[str, dict[str, Any]]]:
+    """Return ordered fallback strategies tailored to the target platform."""
+    has_cookies = COOKIES_FILE.exists() and COOKIES_FILE.stat().st_size > 0
+    strategies: list[tuple[str, dict[str, Any]]] = []
+
+    if platform_name == "YouTube":
+        if has_cookies:
+            strategies.append((
+                "yt-cookies-default",
+                {"cookiefile": str(COOKIES_FILE)},
+            ))
+            strategies.append((
+                "yt-cookies-tv-mweb",
+                {
+                    "cookiefile": str(COOKIES_FILE),
+                    "extractor_args": {"youtube": {"player_client": ["tv", "mweb", "web"]}},
+                },
+            ))
+            # Fallback without cookies in case uploaded cookies expired
+            strategies.append((
+                "yt-android_vr",
+                {"extractor_args": {"youtube": {"player_client": ["android_vr", "ios"]}}},
+            ))
+        else:
+            # On cloud IPs without cookies, mobile/VR clients bypass bot-check far more often
+            strategies.append((
+                "yt-android_vr",
+                {"extractor_args": {"youtube": {"player_client": ["android_vr", "ios"]}}},
+            ))
+            strategies.append((
+                "yt-tv-mweb",
+                {"extractor_args": {"youtube": {"player_client": ["tv", "mweb"]}}},
+            ))
+            strategies.append((
+                "yt-default-ejs",
+                {},
+            ))
+            strategies.append((
+                "yt-web-embedded",
+                {"extractor_args": {"youtube": {"player_client": ["web_embedded", "web_safari"]}}},
+            ))
+    else:
+        base_extra: dict[str, Any] = {}
+        if has_cookies:
+            base_extra["cookiefile"] = str(COOKIES_FILE)
+
+        strategies.append(("native", dict(base_extra)))
+
+        # TLS impersonation via curl_cffi helps with TikTok, Instagram, X, Facebook
+        imp_extra = dict(base_extra)
+        try:
+            from yt_dlp.networking.impersonate import ImpersonateTarget
+            imp_extra["impersonate"] = ImpersonateTarget("chrome")
+            strategies.append(("chrome-impersonate", imp_extra))
+        except Exception:
+            pass
+
+        ipv4_extra = dict(base_extra)
+        ipv4_extra["source_address"] = "0.0.0.0"
+        strategies.append(("ipv4-fallback", ipv4_extra))
+
+    return strategies
+
+
+def _base_ydl_opts(state: JobState, extra: dict[str, Any]) -> dict[str, Any]:
     opts: dict[str, Any] = {
         "noplaylist": True,
         "quiet": True,
@@ -241,19 +321,14 @@ def _base_ydl_opts(state: JobState) -> dict[str, Any]:
         "retries": 2,
         "fragment_retries": 2,
         "concurrent_fragment_downloads": 4,
-        # Force IPv4 to prevent cloud/Render IPv6 stalls on YouTube/TikTok/Meta
-        "source_address": "0.0.0.0",
         "geo_bypass": True,
-        "http_headers": {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/131.0.0.0 Safari/537.36"
-            )
-        },
     }
-    if COOKIES_FILE.exists() and COOKIES_FILE.stat().st_size > 0:
-        opts["cookiefile"] = str(COOKIES_FILE)
+    js_rt = _available_js_runtimes()
+    if js_rt:
+        opts["js_runtimes"] = js_rt
+    if PROXY_URL:
+        opts["proxy"] = PROXY_URL
+    opts.update(extra)
     return opts
 
 
@@ -277,8 +352,7 @@ def _estimate_quality_sizes(info: dict[str, Any]) -> dict[int, int]:
             height = fmt.get("height") or 0
             if not height or height > cap:
                 continue
-            vcodec = fmt.get("vcodec")
-            if vcodec == "none":
+            if fmt.get("vcodec") == "none":
                 continue
             sz = fmt.get("filesize") or fmt.get("filesize_approx") or 0
             if not sz and fmt.get("tbr") and duration:
@@ -297,22 +371,43 @@ def _estimate_quality_sizes(info: dict[str, Any]) -> dict[int, int]:
 
 
 def inspect_media_sync(url: str, state: JobState) -> dict[str, Any]:
-    """Fetch metadata without downloading so the user can choose format/quality."""
-    state.update(stage="inspect", detail="Connecting to platform...")
-    state.add_log(f"Inspecting {state.platform} URL...")
+    """Inspect URL metadata using multi-strategy automatic fallback."""
+    strategies = _build_strategies(state.platform)
+    last_error: Exception | None = None
+    info: Any = None
+    winning_strategy = ""
 
-    opts = _base_ydl_opts(state)
-    opts["skip_download"] = True
-
-    with yt_dlp.YoutubeDL(opts) as ydl:
+    for idx, (strat_name, extra_opts) in enumerate(strategies, start=1):
         if state.cancel_event.is_set():
             raise JobCancelledError("Cancelled by user.")
-        info = ydl.extract_info(url, download=False)
 
-    if state.cancel_event.is_set():
-        raise JobCancelledError("Cancelled by user.")
+        state.update(
+            stage="inspect",
+            detail=f"Trying strategy {idx}/{len(strategies)}: {strat_name}",
+        )
+        state.add_log(f"[engine] Inspect {idx}/{len(strategies)}: {strat_name}")
+
+        opts = _base_ydl_opts(state, extra_opts)
+        opts["skip_download"] = True
+
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+            if isinstance(info, dict):
+                winning_strategy = strat_name
+                state.add_log(f"[engine] Success via {strat_name}")
+                break
+        except JobCancelledError:
+            raise
+        except Exception as exc:
+            last_error = exc
+            short_err = clean_text(str(exc)).splitlines()[0][:80]
+            state.add_log(f"[engine] {strat_name} failed: {short_err}")
+            continue
 
     if not isinstance(info, dict):
+        if last_error is not None:
+            raise last_error
         raise RuntimeError("Could not extract metadata from URL.")
 
     if info.get("_type") == "playlist" and info.get("entries"):
@@ -336,6 +431,7 @@ def inspect_media_sync(url: str, state: JobState) -> dict[str, Any]:
         "url": url,
         "webpage_url": info.get("webpage_url") or url,
         "platform": state.platform,
+        "strategy": winning_strategy,
         "title": str(info.get("title") or "Untitled Media").strip(),
         "uploader": str(info.get("uploader") or info.get("channel") or "Unknown").strip(),
         "duration": int(info.get("duration") or 0),
@@ -355,7 +451,7 @@ def compress_video_with_progress(
     duration: int,
     state: JobState,
 ) -> Path:
-    """Compress video via FFmpeg while streaming live percentage progress into JobState."""
+    """Compress video via FFmpeg while streaming live percentage progress."""
     if not shutil.which("ffmpeg"):
         raise RuntimeError("FFmpeg is not installed on this server.")
 
@@ -426,6 +522,11 @@ def compress_video_with_progress(
             proc.kill()
 
 
+def _cleanup_uid_files(uid: str) -> None:
+    for p in DOWNLOAD_DIR.glob(f"{uid}*"):
+        p.unlink(missing_ok=True)
+
+
 def download_media_sync(
     url: str,
     uid: str,
@@ -433,8 +534,9 @@ def download_media_sync(
     audio_only: bool = False,
     max_height: int = 1080,
     auto_compress: bool = True,
+    preferred_strategy: str | None = None,
 ) -> dict[str, Any]:
-    """Download media with live progress hooks and cancellation checks."""
+    """Download media with multi-strategy fallback, live progress hooks, and cancel support."""
     output_template = str(DOWNLOAD_DIR / f"{uid}.%(ext)s")
 
     def progress_hook(data: dict[str, Any]) -> None:
@@ -475,53 +577,86 @@ def download_media_sync(
         elif status == "finished":
             state.add_log(f"[pp] Finished {pp_name}")
 
-    ydl_opts = _base_ydl_opts(state)
-    ydl_opts.update({
-        "outtmpl": output_template,
-        "progress_hooks": [progress_hook],
-        "postprocessor_hooks": [postprocessor_hook],
-    })
+    strategies = _build_strategies(state.platform)
+    if preferred_strategy:
+        strategies.sort(key=lambda item: 0 if item[0] == preferred_strategy else 1)
 
-    if audio_only:
+    last_error: Exception | None = None
+    info: Any = None
+
+    for idx, (strat_name, extra_opts) in enumerate(strategies, start=1):
+        if state.cancel_event.is_set():
+            raise JobCancelledError("Cancelled by user.")
+
+        _cleanup_uid_files(uid)
+        state.update(
+            stage="download",
+            percent=0.0,
+            downloaded_bytes=0,
+            total_bytes=0,
+            speed_bps=0.0,
+            eta_sec=None,
+            detail=f"Strategy {idx}/{len(strategies)}: {strat_name}",
+        )
+        state.add_log(f"[engine] Download {idx}/{len(strategies)}: {strat_name}")
+
+        ydl_opts = _base_ydl_opts(state, extra_opts)
         ydl_opts.update({
-            "format": "bestaudio/best",
-            "postprocessors": [{
-                "key": "FFmpegExtractAudio",
-                "preferredcodec": "mp3",
-                "preferredquality": "192",
-            }],
+            "outtmpl": output_template,
+            "progress_hooks": [progress_hook],
+            "postprocessor_hooks": [postprocessor_hook],
         })
-    else:
-        if max_height > 0:
-            fmt_str = (
-                f"bestvideo[height<={max_height}][vcodec^=avc1][ext=mp4]+bestaudio[ext=m4a]/"
-                f"bestvideo[height<={max_height}][ext=mp4]+bestaudio[ext=m4a]/"
-                f"best[height<={max_height}][ext=mp4]/"
-                f"bestvideo[height<={max_height}]+bestaudio/"
-                f"best[height<={max_height}]/best"
-            )
+
+        if audio_only:
+            ydl_opts.update({
+                "format": "bestaudio/best",
+                "postprocessors": [{
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "mp3",
+                    "preferredquality": "192",
+                }],
+            })
         else:
-            fmt_str = (
-                "bestvideo[vcodec^=avc1][ext=mp4]+bestaudio[ext=m4a]/"
-                "bestvideo[ext=mp4]+bestaudio[ext=m4a]/"
-                "best[ext=mp4]/bestvideo+bestaudio/best"
-            )
-        ydl_opts.update({
-            "format": fmt_str,
-            "merge_output_format": "mp4",
-        })
+            if max_height > 0:
+                fmt_str = (
+                    f"bestvideo[height<={max_height}][vcodec^=avc1][ext=mp4]+bestaudio[ext=m4a]/"
+                    f"bestvideo[height<={max_height}][ext=mp4]+bestaudio[ext=m4a]/"
+                    f"best[height<={max_height}][ext=mp4]/"
+                    f"bestvideo[height<={max_height}]+bestaudio/"
+                    f"best[height<={max_height}]/best"
+                )
+            else:
+                fmt_str = (
+                    "bestvideo[vcodec^=avc1][ext=mp4]+bestaudio[ext=m4a]/"
+                    "bestvideo[ext=mp4]+bestaudio[ext=m4a]/"
+                    "best[ext=mp4]/bestvideo+bestaudio/best"
+                )
+            ydl_opts.update({
+                "format": fmt_str,
+                "merge_output_format": "mp4",
+            })
 
-    state.update(stage="download", detail="Resolving media stream...")
-    state.add_log(f"Starting download ({state.action_label})...")
-
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=True)
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+            if isinstance(info, dict):
+                break
+        except JobCancelledError:
+            raise
+        except Exception as exc:
+            last_error = exc
+            short_err = clean_text(str(exc)).splitlines()[0][:80]
+            state.add_log(f"[engine] {strat_name} failed: {short_err}")
+            info = None
+            continue
 
     if state.cancel_event.is_set():
         raise JobCancelledError("Cancelled by user.")
 
     if not isinstance(info, dict):
-        raise RuntimeError("Failed to extract media information.")
+        if last_error is not None:
+            raise last_error
+        raise RuntimeError("Failed to download media.")
 
     ext = "mp3" if audio_only else "mp4"
     matches = [
