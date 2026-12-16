@@ -1,14 +1,10 @@
-# Private Telegram Media Downloader (Bot + Mini App)
+# Private Telegram Media Downloader v3 (Chat-Native + Live Telemetry)
 
-Private Telegram Bot + Mini App locked to your Telegram account (`OWNER_ID=6020946229`).
+Private Telegram bot locked to `OWNER_ID=6020946229`.
 
-## Deploy on Render (Method A)
-1. Push all files inside `tg-downloader` to a private GitHub repository.
-2. In Render, create a new **Web Service** -> select your repo -> **Runtime: Docker** -> **Free**.
-3. Set Environment Variables:
-   - `BOT_TOKEN` = your token from `@BotFather`
-   - `OWNER_ID` = `6020946229`
-   - `USE_WEBHOOK` = `1`
-   - `WEBHOOK_SECRET` = `RevBot2026SecretKey`
-   *(No need to manually set `PUBLIC_URL`; `bot.py` automatically reads `RENDER_EXTERNAL_URL`.)*
-4. Click **Deploy Web Service**, then send `/start` to your bot in Telegram.
+## Features
+- Chat-native workflow: paste any link directly in Telegram and choose quality/format via inline buttons.
+- Live real-time progress dashboard: stage checklist, progress bar, downloaded/total MB, speed, ETA, elapsed time, and background `yt-dlp` / `FFmpeg` log stream.
+- Non-blocking background execution (prevents Render webhook timeouts and hangs) with hard timeouts and live `Abort Job` button.
+- IPv4 enforcement (`0.0.0.0`) to prevent cloud IPv6 hangs on YouTube/TikTok/Instagram.
+- Built-in `/settings`, `/status`, `/history`, `/cookies` (upload `cookies.txt` directly in chat), `/mp3`, and `/cancel`.

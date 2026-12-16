@@ -1,6 +1,7 @@
 .env
-cookies.txt
+data/
 downloads/
+cookies.txt
 __pycache__/
 *.pyc
 .venv/
