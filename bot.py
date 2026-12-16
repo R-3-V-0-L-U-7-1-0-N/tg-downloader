@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import uuid
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qsl
 
 import yt_dlp
@@ -22,6 +23,7 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     MenuButtonWebApp,
     Message,
+    ReplyParameters,
     WebAppInfo,
 )
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler
@@ -44,14 +46,27 @@ def load_dotenv_file(env_path: Path) -> None:
             os.environ[key] = value
 
 
+def parse_int_env(name: str, default: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
 load_dotenv_file(BASE_DIR / ".env")
 
 # --- Configuration ---
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-OWNER_ID = int(os.getenv("OWNER_ID", "0"))
-PUBLIC_URL = os.getenv("PUBLIC_URL", "").rstrip("/")
-PORT = int(os.getenv("PORT", "8080"))
-USE_WEBHOOK = os.getenv("USE_WEBHOOK", "0") == "1"
+OWNER_ID = parse_int_env("OWNER_ID", 0)
+PUBLIC_URL = (
+    os.getenv("PUBLIC_URL", "").strip()
+    or os.getenv("RENDER_EXTERNAL_URL", "").strip()
+).rstrip("/")
+PORT = parse_int_env("PORT", 8080)
+USE_WEBHOOK = os.getenv("USE_WEBHOOK", "0").strip() == "1"
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip() or None
 WEBHOOK_PATH = "/webhook"
 
@@ -60,9 +75,18 @@ DOWNLOAD_DIR = BASE_DIR / "downloads"
 DOWNLOAD_DIR.mkdir(exist_ok=True)
 COOKIES_FILE = BASE_DIR / "cookies.txt"
 
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+
 # Decode cookies from base64 env variable if provided
-if os.getenv("COOKIES_B64") and not COOKIES_FILE.exists():
-    COOKIES_FILE.write_bytes(base64.b64decode(os.getenv("COOKIES_B64", "")))
+cookies_b64 = os.getenv("COOKIES_B64", "").strip()
+if cookies_b64 and not COOKIES_FILE.exists():
+    try:
+        COOKIES_FILE.write_bytes(base64.b64decode(cookies_b64))
+    except Exception as exc:
+        logging.warning("Failed to decode COOKIES_B64: %s", exc)
 
 MAX_TG_SIZE = 49 * 1024 * 1024  # 49MB safety limit for Telegram Bot API
 URL_PATTERN = re.compile(
@@ -70,15 +94,12 @@ URL_PATTERN = re.compile(
     r"(?:youtube\.com|youtu\.be|tiktok\.com|instagram\.com|facebook\.com|fb\.watch|x\.com|twitter\.com)/\S+)"
 )
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-)
+BOT_APP_KEY: web.AppKey[Bot] = web.AppKey("bot", Bot)
 
 dp = Dispatcher()
 dp.message.filter(F.from_user.id == OWNER_ID)
 
-BACKGROUND_TASKS: set[asyncio.Task] = set()
+BACKGROUND_TASKS: set[asyncio.Task[Any]] = set()
 
 
 # --- Telegram Mini App Auth Verification ---
@@ -138,11 +159,11 @@ def compress_video(input_path: Path, output_path: Path, duration: int) -> Path:
 
 def download_media_sync(
     url: str, uid: str, audio_only: bool = False, max_height: int = 1080
-) -> dict:
+) -> dict[str, Any]:
     """Download media with yt-dlp in a worker thread."""
     output_template = str(DOWNLOAD_DIR / f"{uid}.%(ext)s")
 
-    ydl_opts: dict = {
+    ydl_opts: dict[str, Any] = {
         "outtmpl": output_template,
         "noplaylist": True,
         "quiet": True,
@@ -176,6 +197,9 @@ def download_media_sync(
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=True)
 
+    if not isinstance(info, dict):
+        raise RuntimeError("Failed to extract media information from URL.")
+
     ext = "mp3" if audio_only else "mp4"
     matches = [
         p for p in DOWNLOAD_DIR.glob(f"{uid}.*")
@@ -197,11 +221,18 @@ def download_media_sync(
 
     return {
         "path": file_path,
-        "title": (info.get("title") or "Media")[:1000],
+        "title": str(info.get("title") or "Media")[:1000],
         "duration": duration,
         "width": int(info.get("width") or 0) or None,
         "height": int(info.get("height") or 0) or None,
     }
+
+
+async def safe_edit_text(msg: Message, text: str) -> None:
+    try:
+        await msg.edit_text(text)
+    except Exception as exc:
+        logging.debug("Could not edit status message: %s", exc)
 
 
 async def execute_download_and_send(
@@ -213,10 +244,15 @@ async def execute_download_and_send(
     reply_to_message_id: int | None = None,
 ) -> None:
     """Download media and send it directly to the user chat."""
+    reply_params = (
+        ReplyParameters(message_id=reply_to_message_id)
+        if reply_to_message_id is not None
+        else None
+    )
     status = await bot.send_message(
         chat_id=chat_id,
         text="Downloading...",
-        reply_to_message_id=reply_to_message_id,
+        reply_parameters=reply_params,
     )
     uid = uuid.uuid4().hex
 
@@ -227,10 +263,12 @@ async def execute_download_and_send(
         file_path: Path = result["path"]
 
         if file_path.stat().st_size > 50 * 1024 * 1024:
-            await status.edit_text("File still exceeds Telegram 50MB limit after compression.")
+            await safe_edit_text(
+                status, "File still exceeds Telegram 50MB limit after compression."
+            )
             return
 
-        await status.edit_text("Uploading...")
+        await safe_edit_text(status, "Uploading...")
         media = FSInputFile(file_path)
 
         if audio_only:
@@ -251,11 +289,14 @@ async def execute_download_and_send(
                 supports_streaming=True,
             )
 
-        await status.delete()
+        try:
+            await status.delete()
+        except Exception:
+            pass
 
     except Exception as exc:
         logging.error("Download failed for %s: %s", url, exc)
-        await status.edit_text(f"Download failed:\n{str(exc)[:300]}")
+        await safe_edit_text(status, f"Download failed:\n{str(exc)[:300]}")
     finally:
         for temp_file in DOWNLOAD_DIR.glob(f"{uid}*"):
             temp_file.unlink(missing_ok=True)
@@ -316,7 +357,7 @@ async def handle_direct_link(message: Message, bot: Bot) -> None:
 
 
 # --- HTTP / Mini App Endpoints ---
-async def handle_index(_request: web.Request) -> web.Response:
+async def handle_index(_request: web.Request) -> web.StreamResponse:
     if not HTML_FILE.exists():
         return web.Response(text="index.html not found", status=404)
     return web.FileResponse(HTML_FILE)
@@ -353,7 +394,7 @@ async def handle_api_download(request: web.Request) -> web.Response:
     if max_height not in (480, 720, 1080):
         max_height = 1080
 
-    bot: Bot = request.app["bot"]
+    bot = request.app[BOT_APP_KEY]
     task = asyncio.create_task(
         execute_download_and_send(
             bot=bot,
@@ -389,14 +430,18 @@ async def main() -> None:
     bot = Bot(token=BOT_TOKEN)
 
     app = web.Application()
-    app["bot"] = bot
+    app[BOT_APP_KEY] = bot
     app.router.add_get("/", handle_index)
     app.router.add_get("/health", handle_health)
     app.router.add_post("/api/download", handle_api_download)
 
-    if USE_WEBHOOK:
-        if not PUBLIC_URL.startswith("https://"):
-            raise ValueError("PUBLIC_URL must be an HTTPS URL when USE_WEBHOOK=1.")
+    use_webhook_active = USE_WEBHOOK and PUBLIC_URL.startswith("https://")
+    if USE_WEBHOOK and not use_webhook_active:
+        logging.warning(
+            "USE_WEBHOOK=1 but PUBLIC_URL/RENDER_EXTERNAL_URL is missing. Falling back to polling."
+        )
+
+    if use_webhook_active:
         SimpleRequestHandler(
             dispatcher=dp, bot=bot, secret_token=WEBHOOK_SECRET
         ).register(app, path=WEBHOOK_PATH)
@@ -410,7 +455,7 @@ async def main() -> None:
     await configure_menu_button(bot)
 
     try:
-        if USE_WEBHOOK:
+        if use_webhook_active:
             await bot.set_webhook(
                 url=f"{PUBLIC_URL}{WEBHOOK_PATH}",
                 secret_token=WEBHOOK_SECRET,
